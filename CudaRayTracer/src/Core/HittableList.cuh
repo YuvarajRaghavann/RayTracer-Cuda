@@ -1,5 +1,6 @@
 #pragma once
 #include "Hittable.cuh"
+#include "Material.cuh"
 namespace CRT
 {
 	class HittableList : public Hittable

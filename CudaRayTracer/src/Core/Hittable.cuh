@@ -14,6 +14,7 @@ namespace CRT
 	public:
 		__device__ virtual inline bool hit(const Ray& ray, Interval ray_t, HitInfo& info) const = 0;
 		__device__ AABB boundingBox() const { return m_BoundingBox; }
+		__host__ __device__ virtual ~Hittable() {}
 
 	protected:
 		AABB m_BoundingBox;

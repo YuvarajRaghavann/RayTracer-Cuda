@@ -9,6 +9,8 @@
 #include <string>
 #include <unordered_map>
 #include <set>
+#include <limits>
+#include <stdexcept>
 
 struct MeshData {
 	std::vector<Vertex> vertices;
@@ -16,18 +18,48 @@ struct MeshData {
 	std::vector<int> faceMaterialIds;
 };
 
+// Data-driven scene description (used by the headless/web renderer).
+struct ModelSpec {
+	std::string path;                 // OBJ file (relative to the assets dir)
+	float targetSize = 1.0f;          // largest bounding-box extent after scaling
+	CRT::Vec3 position = CRT::Vec3(0.0f); // where the bottom-centre of the bbox is placed
+	bool overrideMaterial = false;    // ignore the .mtl and use `material` for all faces
+	CRT::MaterialData material;
+};
+
+struct SceneSpec {
+	std::vector<ModelSpec> models;
+	std::vector<CUDAKernels::SphereSpec> spheres;
+};
+
+struct SceneStats {
+	int meshes = 0;
+	size_t triangles = 0;
+	size_t vertices = 0;
+	int materials = 0;
+	int objects = 0;
+};
+
 class SceneManager {
 public:
 	SceneManager(int width, int height);
 	~SceneManager();
 
+	// Legacy interactive scene (Cornell box + bunny, original normalisation).
 	void initializeScene(const CUDAHelpers::RenderConfig& renderConfig, curandState* dRandState);
+	// Data-driven scene used by the headless renderer.
+	void initializeScene(const CUDAHelpers::RenderConfig& renderConfig, curandState* dRandState,
+		const SceneSpec& spec, const std::string& assetsDir);
 	CRT::BVHNode* getBVHNodes() const { return m_dBVHNodes; }
 	CRT::HittableList* getWorld() const { return m_dWorld; }
+	const SceneStats& getStats() const { return m_Stats; }
 
 private:
 	void initMeshes(curandState* dRandState);
-	void loadObject(const std::string& filename, std::vector<MeshData>& meshDataList);
+	void initMeshesFromFiles(const std::vector<std::string>& files, const std::vector<const ModelSpec*>& specs, curandState* dRandState);
+	void loadObject(const std::string& filename, std::vector<MeshData>& meshDataList, const ModelSpec* spec = nullptr);
+	void uploadMaterials();
+	void buildSceneBVH(curandState* dRandState);
 
 	int m_Width;
 	int m_Height;
@@ -54,6 +86,11 @@ private:
 	// Materials
 	CRT::MaterialData* m_dMaterialsData = nullptr; // array of all MaterialData on device
 	std::vector<CRT::MaterialData> m_SceneMaterialsData; // host side
+	std::vector<uint32_t> m_FileMaterialBase; // index of each file's first material in m_SceneMaterialsData
+
+	CUDAKernels::SphereSpec* m_dSpheres = nullptr;
+	int* m_dErrorFlag = nullptr;
+	SceneStats m_Stats;
 };
 
 // Implementation
@@ -64,46 +101,103 @@ SceneManager::SceneManager(int width, int height) : m_Width(width), m_Height(hei
 }
 
 SceneManager::~SceneManager() {
-	CUDA_CHECK(cudaFree(m_dWorld));
-	CUDA_CHECK(cudaFree(m_dObjectsNum));
-	CUDA_CHECK(cudaFree(m_dBVHNodes));
-	CUDA_CHECK(cudaFree(m_dMeshes));
-	CUDA_CHECK(cudaFree(m_dVertices));
-	CUDA_CHECK(cudaFree(m_dIndices));
-	CUDA_CHECK(cudaFree(m_dFaceMaterialIds));
+	// Never throw from a destructor: free what was allocated and ignore errors
+	// (the context may already be torn down after a failure).
+	// Note: objects/materials created with device-side `new` inside kernels live
+	// on the device heap and are released when the CUDA context is destroyed.
+	// The headless renderer runs one process per job, so the context (and all
+	// device memory) is reclaimed when the job ends.
+	cudaFree(m_dWorld);
+	cudaFree(m_dObjectsNum);
+	cudaFree(m_dBVHNodes);
+	cudaFree(m_dMeshes);
+	cudaFree(m_dVertices);
+	cudaFree(m_dIndices);
+	cudaFree(m_dFaceMaterialIds);
 	cudaFree(m_dMaterialsData);
+	cudaFree(m_dSpheres);
+	cudaFree(m_dErrorFlag);
 }
 
-void SceneManager::initializeScene(const CUDAHelpers::RenderConfig& renderConfig, curandState* dRandState) {
-	initMeshes(dRandState);
-
+void SceneManager::uploadMaterials() {
 	if (!m_SceneMaterialsData.empty()) {
-		cudaMalloc(&m_dMaterialsData, sizeof(CRT::MaterialData) * m_SceneMaterialsData.size());
-		cudaMemcpy(m_dMaterialsData,
+		CUDA_CHECK(cudaMalloc(&m_dMaterialsData, sizeof(CRT::MaterialData) * m_SceneMaterialsData.size()));
+		CUDA_CHECK(cudaMemcpy(m_dMaterialsData,
 			m_SceneMaterialsData.data(),
 			sizeof(CRT::MaterialData) * m_SceneMaterialsData.size(),
-			cudaMemcpyHostToDevice);
+			cudaMemcpyHostToDevice));
 	}
+}
 
-	CUDAKernels::createRandomWorld CUDA_KERNEL(1, 1) (m_dWorld, m_dMeshes, m_NumMeshes, m_dMaterialsData, (int)m_SceneMaterialsData.size(), m_dObjectsNum, dRandState);
-	CUDA_CHECK(cudaGetLastError());
-	CUDA_CHECK(cudaDeviceSynchronize());
-
-	int maxNodes = 2 * (*m_dObjectsNum) - 1;
+void SceneManager::buildSceneBVH(curandState* dRandState) {
+	int numObjects = *m_dObjectsNum;
+	if (numObjects <= 0) throw std::runtime_error("Scene contains no objects");
+	int maxNodes = 2 * numObjects - 1;
 	CUDA_CHECK(cudaMalloc(&m_dBVHNodes, maxNodes * sizeof(CRT::BVHNode)));
 
 	CUDAKernels::createBVH CUDA_KERNEL(1, 1) (m_dWorld, m_dBVHNodes, dRandState);
 	CUDA_CHECK(cudaGetLastError());
 	CUDA_CHECK(cudaDeviceSynchronize());
+	m_Stats.objects = numObjects;
+	m_Stats.materials = (int)m_SceneMaterialsData.size();
+}
+
+void SceneManager::initializeScene(const CUDAHelpers::RenderConfig& renderConfig, curandState* dRandState,
+	const SceneSpec& spec, const std::string& assetsDir)
+{
+	std::vector<std::string> files;
+	std::vector<const ModelSpec*> specs;
+	for (const auto& m : spec.models) {
+		files.push_back(assetsDir.empty() ? m.path : assetsDir + "/" + m.path);
+		specs.push_back(&m);
+	}
+	initMeshesFromFiles(files, specs, dRandState);
+	uploadMaterials();
+
+	int numSpheres = (int)spec.spheres.size();
+	if (numSpheres > 0) {
+		CUDA_CHECK(cudaMalloc(&m_dSpheres, sizeof(CUDAKernels::SphereSpec) * numSpheres));
+		CUDA_CHECK(cudaMemcpy(m_dSpheres, spec.spheres.data(), sizeof(CUDAKernels::SphereSpec) * numSpheres, cudaMemcpyHostToDevice));
+	}
+	CUDA_CHECK(cudaMallocManaged(&m_dErrorFlag, sizeof(int)));
+	*m_dErrorFlag = 0;
+
+	CUDAKernels::createSceneWorld CUDA_KERNEL(1, 1) (m_dWorld, m_dMeshes, m_NumMeshes,
+		m_dMaterialsData, (int)m_SceneMaterialsData.size(), m_dSpheres, numSpheres, m_dObjectsNum, m_dErrorFlag);
+	CUDA_CHECK(cudaGetLastError());
+	CUDA_CHECK(cudaDeviceSynchronize());
+	if (*m_dErrorFlag != 0) {
+		throw std::runtime_error("Scene creation failed on device (code " + std::to_string(*m_dErrorFlag) +
+			"): material/object limit reached or device heap exhausted");
+	}
+	buildSceneBVH(dRandState);
+}
+
+void SceneManager::initializeScene(const CUDAHelpers::RenderConfig& renderConfig, curandState* dRandState) {
+	initMeshes(dRandState);
+
+	uploadMaterials();
+
+	CUDAKernels::createRandomWorld CUDA_KERNEL(1, 1) (m_dWorld, m_dMeshes, m_NumMeshes, m_dMaterialsData, (int)m_SceneMaterialsData.size(), m_dObjectsNum, dRandState);
+	CUDA_CHECK(cudaGetLastError());
+	CUDA_CHECK(cudaDeviceSynchronize());
+
+	buildSceneBVH(dRandState);
 }
 
 void SceneManager::initMeshes(curandState* dRandState) {
 	std::vector<std::string> modelFiles = {
 	"assets/models/CornellBox-Original.obj",
 		"assets/models/bunny.obj" };
+	initMeshesFromFiles(modelFiles, std::vector<const ModelSpec*>(modelFiles.size(), nullptr), dRandState);
+}
+
+void SceneManager::initMeshesFromFiles(const std::vector<std::string>& modelFiles,
+	const std::vector<const ModelSpec*>& specs, curandState* dRandState)
+{
 	std::vector<MeshData> allMeshData;
-	for (const auto& file : modelFiles) {
-		loadObject(file, allMeshData);
+	for (size_t f = 0; f < modelFiles.size(); f++) {
+		loadObject(modelFiles[f], allMeshData, specs[f]);
 	}
 
 	m_NumMeshes = (int)allMeshData.size();
@@ -119,9 +213,6 @@ void SceneManager::initMeshes(curandState* dRandState) {
 	m_IndexCounts.resize(m_NumMeshes);
 	m_FaceMatOffsets.resize(m_NumMeshes);
 	m_FaceCounts.resize(m_NumMeshes);
-	std::vector<uint32_t> materialIDoffset;
-
-	std::set<int> m_UniqueMaterialsPerMesh;
 	for (int i = 0; i < m_NumMeshes; i++) {
 		MeshData& md = allMeshData[i];
 
@@ -133,37 +224,39 @@ void SceneManager::initMeshes(curandState* dRandState) {
 		m_IndexOffsets[i] = baseIndex;
 		m_FaceMatOffsets[i] = baseFaceMat;
 
-		// Insert the mesh’s vertices
+		// Insert the mesh's vertices
 		allVertices.insert(allVertices.cend(), md.vertices.cbegin(), md.vertices.cend());
 		allIndices.insert(allIndices.end(), md.indices.cbegin(), md.indices.cend());
 		allFaceMatIds.insert(allFaceMatIds.cend(),
 			md.faceMaterialIds.cbegin(),
 			md.faceMaterialIds.cend());
 
-		m_UniqueMaterialsPerMesh.clear();
-		m_UniqueMaterialsPerMesh.insert(md.faceMaterialIds.cbegin(), md.faceMaterialIds.cend());
-		materialIDoffset.push_back(m_UniqueMaterialsPerMesh.size());
 		m_VertexCounts[i] = (uint32_t)md.vertices.size();
 		m_IndexCounts[i] = (uint32_t)md.indices.size();
 		m_FaceCounts[i] = (uint32_t)md.faceMaterialIds.size();
 	}
 
-	// Allocate GPU arrays
-	cudaMalloc(&m_dVertices, allVertices.size() * sizeof(Vertex));
-	cudaMalloc(&m_dIndices, allIndices.size() * sizeof(uint32_t));
-	cudaMalloc(&m_dFaceMaterialIds, allFaceMatIds.size() * sizeof(int));
+	m_Stats.meshes = m_NumMeshes;
+	m_Stats.vertices = allVertices.size();
+	m_Stats.triangles = allIndices.size() / 3;
+	if (m_NumMeshes == 0) return; // sphere-only scene
 
-	cudaMemcpy(m_dVertices, allVertices.data(),
+	// Allocate GPU arrays (now error-checked)
+	CUDA_CHECK(cudaMalloc(&m_dVertices, allVertices.size() * sizeof(Vertex)));
+	CUDA_CHECK(cudaMalloc(&m_dIndices, allIndices.size() * sizeof(uint32_t)));
+	CUDA_CHECK(cudaMalloc(&m_dFaceMaterialIds, allFaceMatIds.size() * sizeof(int)));
+
+	CUDA_CHECK(cudaMemcpy(m_dVertices, allVertices.data(),
 		allVertices.size() * sizeof(Vertex),
-		cudaMemcpyHostToDevice);
+		cudaMemcpyHostToDevice));
 
-	cudaMemcpy(m_dIndices, allIndices.data(),
+	CUDA_CHECK(cudaMemcpy(m_dIndices, allIndices.data(),
 		allIndices.size() * sizeof(uint32_t),
-		cudaMemcpyHostToDevice);
+		cudaMemcpyHostToDevice));
 
-	cudaMemcpy(m_dFaceMaterialIds, allFaceMatIds.data(),
+	CUDA_CHECK(cudaMemcpy(m_dFaceMaterialIds, allFaceMatIds.data(),
 		allFaceMatIds.size() * sizeof(int),
-		cudaMemcpyHostToDevice);
+		cudaMemcpyHostToDevice));
 
 	CUDA_CHECK(cudaMalloc(&m_dMeshes, m_NumMeshes * sizeof(CRT::Mesh)));
 	// For each mesh, call initMesh
@@ -174,7 +267,11 @@ void SceneManager::initMeshes(curandState* dRandState) {
 		uint32_t iOffset = m_IndexOffsets[i];
 
 		uint32_t faceMatOffset = m_FaceMatOffsets[i];
-		uint32_t materialIDOffset = i == 0 ? 0 : materialIDoffset[i - 1];
+		// FIX: face material ids are local to their OBJ file, so the offset is the
+		// index of that file's first material (previously the number of unique
+		// materials used by the *previous* mesh, which breaks for >2 files or
+		// files with unused materials).
+		uint32_t materialIDOffset = m_FileMaterialBase[i];
 
 		// Kernel call
 		CUDAKernels::initMesh CUDA_KERNEL(1, 1) (
@@ -195,7 +292,7 @@ void SceneManager::initMeshes(curandState* dRandState) {
 	}
 }
 
-void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>& meshDataList) {
+void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>& meshDataList, const ModelSpec* spec) {
 	// 1. Load OBJ using TinyObj
 	tinyobj::attrib_t attrib;
 	std::vector<tinyobj::shape_t> shapes;
@@ -212,12 +309,23 @@ void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>
 	}
 
 	// Load the OBJ file
-	bool ret = tinyobj::LoadObj(&attrib, &shapes, &materials, &err, filename.c_str(), base_dir.c_str());
+	bool ret = tinyobj::LoadObj(&attrib, &shapes, &materials, &warn, &err, filename.c_str(), base_dir.c_str());
 	if (!warn.empty()) std::cerr << "TinyObjLoader warning: " << warn << std::endl;
 	if (!err.empty())  std::cerr << "TinyObjLoader error:   " << err << std::endl;
 	if (!ret) throw std::runtime_error("Failed to load object: " + filename);
 
-	size_t baseMatIndex = materials.size();
+	m_FileMaterialBase.push_back(static_cast<uint32_t>(m_SceneMaterialsData.size()));
+	const bool useOverride = spec && spec->overrideMaterial;
+	if (useOverride) {
+		materials.clear();
+		m_SceneMaterialsData.push_back(spec->material);
+	}
+	else if (materials.empty()) {
+		// No .mtl: give the file its own neutral grey material instead of
+		// silently borrowing whichever material happens to come next.
+		m_SceneMaterialsData.push_back(CRT::MaterialData(CRT::MaterialType::Lambertian, CRT::Vec3(0.5f), 0.f, 1.f, CRT::Vec3(0.f)));
+	}
+	const int localMaterialCount = materials.empty() ? 1 : static_cast<int>(materials.size());
 	// For each tinyobj material, build a MaterialData
 	for (size_t i = 0; i < materials.size(); i++) {
 		const auto& mat = materials[i];
@@ -250,7 +358,9 @@ void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>
 	MeshData meshData;
 	std::unordered_map<std::string, uint32_t> uniqueVerts;
 	for (const auto& shape : shapes) {
-		meshData.vertices.resize(attrib.vertices.size());
+		// FIX: attrib.vertices holds 3 floats per vertex; sizing by the float
+		// count created 2N junk vertices at the origin that polluted bounds.
+		meshData.vertices.resize(attrib.vertices.size() / 3);
 
 		size_t indexOffset = 0;
 		for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); f++) {
@@ -259,7 +369,7 @@ void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>
 			int faceMatId = 0;
 			if (f < shape.mesh.material_ids.size()) {
 				faceMatId = shape.mesh.material_ids[f];
-				if (faceMatId < 0 || faceMatId >= static_cast<int>(m_SceneMaterialsData.size())) {
+				if (useOverride || faceMatId < 0 || faceMatId >= localMaterialCount) {
 					faceMatId = 0;
 				}
 			}
@@ -304,6 +414,25 @@ void SceneManager::loadObject(const std::string& filename, std::vector<MeshData>
 	}
 	meshDataList.push_back(meshData);
 
+	if (spec) {
+		// Data-driven placement: normalise only this model, then place the
+		// bottom-centre of its bounding box at spec->position.
+		MeshData& md = meshDataList.back();
+		CRT::Vec3 mn(std::numeric_limits<float>::max());
+		CRT::Vec3 mx(std::numeric_limits<float>::lowest());
+		for (const auto& v : md.vertices) {
+			mn = CRT::Vec3::min(mn, v.Position);
+			mx = CRT::Vec3::max(mx, v.Position);
+		}
+		float extent = (mx - mn).maxComponent();
+		if (!(extent > 0.f)) throw std::runtime_error("Model has no extent: " + filename);
+		float s = spec->targetSize / extent;
+		CRT::Vec3 bottomCentre((mn.x() + mx.x()) * 0.5f, mn.y(), (mn.z() + mx.z()) * 0.5f);
+		for (auto& v : md.vertices) v.Position = (v.Position - bottomCentre) * s + spec->position;
+		return;
+	}
+
+	// Legacy interactive behaviour (unchanged): normalise all meshes loaded so far.
 	// Calculate bounding box and normalize
 	CRT::Vec3 minBounds(std::numeric_limits<float>::max());
 	CRT::Vec3 maxBounds(std::numeric_limits<float>::lowest());

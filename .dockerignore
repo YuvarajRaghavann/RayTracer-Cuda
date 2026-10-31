@@ -1,0 +1,11 @@
+.git
+**/bin/
+bin-int/
+build/
+web/node_modules
+web/dist
+**/__pycache__
+*.png
+CudaRayTracer/vendor/
+CudaRayTracer/scenes/models/bunny.obj
+Screenshots/

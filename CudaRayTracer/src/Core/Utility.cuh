@@ -1,6 +1,6 @@
 #pragma once
 #include <curand_kernel.h>
-#include"vec3.cuh"
+#include "Vec3.cuh"
 
 namespace CRT
 {

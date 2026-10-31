@@ -4,7 +4,10 @@
 #include "Ray.cuh"
 #include "Utility.cuh"
 #include <cuda_runtime.h>
+#include <cmath>
+#ifndef CRT_HEADLESS
 #include <SFML/Window/Keyboard.hpp>
+#endif
 
 namespace CRT
 {
@@ -43,6 +46,37 @@ namespace CRT
 			);
 		}
 
+		// ---- Headless / API helpers (no window or keyboard required) ----
+
+		// Orient the camera so that it looks from `position` towards `target`.
+		// The camera views along -m_Front (see updateCameraVectors), so yaw/pitch
+		// are solved for that convention.
+		__host__ void lookAt(const Vec3& position, const Vec3& target)
+		{
+			m_Position = position;
+			Vec3 d = unitVector(target - position);
+			float py = fmaxf(-1.0f, fminf(1.0f, d.y()));
+			m_Pitch = asinf(py) * 180.0f / PI;
+			m_Yaw = atan2f(d.z(), d.x()) * 180.0f / PI;
+			m_Pitch = fmaxf(-89.0f, fminf(89.0f, m_Pitch));
+			updateCameraVectors();
+		}
+
+		__host__ void setLens(float verticalFov, float aperture, float focusDist)
+		{
+			m_VerticalFOV = verticalFov;
+			m_Aperture = aperture;
+			m_FocusDist = fmaxf(0.01f, focusDist);
+			updateCameraVectors();
+		}
+
+		__host__ void setSamplesPerPixel(int spp)
+		{
+			m_SamplesPerPixel = spp < 1 ? 1 : spp;
+			m_PixelSampleScale = 1.f / m_SamplesPerPixel;
+		}
+
+#ifndef CRT_HEADLESS
 		__host__ void updateCamera(float deltaTime, int windowWidth, int windowHeight, float mouseX, float mouseY, bool mousePressed)
 		{
 			updateRotation(deltaTime, windowWidth, windowHeight, mouseX, mouseY, mousePressed);
@@ -71,6 +105,8 @@ namespace CRT
 			m_PixelSampleScale = 1.f / m_SamplesPerPixel;
 		}
 
+#endif // CRT_HEADLESS
+
 		__host__ bool isCameraInMotion()
 		{
 			return m_CameraRotates || m_CameraMoves;
@@ -85,6 +121,7 @@ namespace CRT
 		__host__ float getFocusDistance() const { return m_FocusDist; }
 
 	private:
+#ifndef CRT_HEADLESS
 		__host__ void updateRotation(float deltaTime, int windowWidth, int windowHeight, float mouseX, float mouseY, bool mousePressed)
 		{
 			static bool firstMouse = true;
@@ -155,6 +192,7 @@ namespace CRT
 			else
 				m_CameraMoves = false;
 		}
+#endif // CRT_HEADLESS
 
 		__host__ __device__ void updateCameraVectors()
 		{

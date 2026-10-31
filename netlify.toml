@@ -1,0 +1,28 @@
+# Netlify: build the static frontend from web/.
+# Set CRT_API_BASE_URL (public https URL of the API gateway or worker) in
+# Netlify → Site configuration → Environment variables, then redeploy.
+[build]
+  base = "web"
+  command = "npm ci --no-audit --no-fund || npm install --no-audit --no-fund; npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "20"
+
+# SPA fallback so refreshing any route serves the app
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"
+
+[[headers]]
+  for = "/config.js"
+  [headers.values]
+    Cache-Control = "no-cache"

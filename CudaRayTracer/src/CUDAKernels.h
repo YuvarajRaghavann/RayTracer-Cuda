@@ -25,31 +25,57 @@ namespace CUDAKernels {
 		curand_init(seed, pixel_index, 0, &rand_state[pixel_index]);
 	}
 
+	// Builds a device-side Material from host-provided MaterialData.
+	__device__ inline CRT::Material* makeMaterial(const CRT::MaterialData& d)
+	{
+		switch (d.getType()) {
+		case CRT::MaterialType::Lambertian:   return new CRT::Lambertian(d.getAlbedo());
+		case CRT::MaterialType::Metal:        return new CRT::Metal(d.getAlbedo(), d.getRoughness());
+		case CRT::MaterialType::Dielectric:   return new CRT::Dielectric(d.getIOR());
+		case CRT::MaterialType::DiffuseLight: return new CRT::DiffuseLight(d.getEmission());
+		}
+		return nullptr;
+	}
+
 	__device__ void createMaterialsKernel(CRT::HittableList* world,
 		const CRT::MaterialData* dMatData,
 		int matCount)
 	{
 		if (threadIdx.x == 0 && blockIdx.x == 0) {
 			for (int i = 0; i < matCount; i++) {
-				CRT::MaterialType t = dMatData[i].getType();
-				CRT::Material* matPtr = nullptr;
-
-				if (t == CRT::MaterialType::Lambertian) {
-					matPtr = new CRT::Lambertian(dMatData[i].getAlbedo());
-				}
-				else if (t == CRT::MaterialType::Metal) {
-					matPtr = new CRT::Metal(dMatData[i].getAlbedo(),
-						dMatData[i].getRoughness());
-				}
-				else if (t == CRT::MaterialType::Dielectric) {
-					matPtr = new CRT::Dielectric(dMatData[i].getIOR());
-				}
-				else if (t == CRT::MaterialType::DiffuseLight) {
-					matPtr = new CRT::DiffuseLight(dMatData[i].getEmission());
-				}
-
-				world->addMaterial(matPtr);
+				world->addMaterial(makeMaterial(dMatData[i]));
 			}
+		}
+	}
+
+	// Analytic sphere description used by data-driven (headless) scenes.
+	struct SphereSpec {
+		CRT::Vec3 center;
+		float radius;
+		CRT::MaterialData material;
+	};
+
+	// Data-driven world creation: meshes + materials loaded from OBJ files and an
+	// explicit list of spheres. Used by the headless renderer; the interactive
+	// app keeps using createRandomWorld below.
+	__global__ void createSceneWorld(CRT::HittableList* world, CRT::Mesh* meshes, int numMeshes,
+		CRT::MaterialData* materialsData, int materialsNum,
+		SphereSpec* spheres, int numSpheres, int* objectsNum, int* errorFlag)
+	{
+		if (threadIdx.x == 0 && blockIdx.x == 0) {
+			new (world) CRT::HittableList();
+			*errorFlag = 0;
+			createMaterialsKernel(world, materialsData, materialsNum);
+			if (world->m_NumMaterials != materialsNum) *errorFlag = 1;
+			for (int i = 0; i < numMeshes; ++i) world->add(&meshes[i]);
+			for (int i = 0; i < numSpheres; ++i) {
+				CRT::Material* m = makeMaterial(spheres[i].material);
+				if (!m) { *errorFlag = 2; continue; }
+				int mi = world->addMaterial(m);
+				if (mi < 0) { *errorFlag = 3; continue; }
+				world->add(new CRT::Sphere(spheres[i].center, spheres[i].radius, mi));
+			}
+			*objectsNum = world->m_NumObjects;
 		}
 	}
 
@@ -99,49 +125,55 @@ namespace CUDAKernels {
 		}
 	}
 
-	__device__ CRT::Color rayColor(const CRT::Ray& r, CRT::BVHNode* d_sceneRoot, CRT::HittableList* d_world, curandState* rand_state) {
+	// Iterative path tracer shared by the interactive and headless renderers.
+	// FIX: emitted radiance is now multiplied by the path throughput. Previously
+	// a ray that hit a light after N bounces returned the raw emission, which
+	// ignored the colour/attenuation of every surface along the path.
+	__device__ CRT::Color traceRay(const CRT::Ray& r, CRT::BVHNode* d_sceneRoot, CRT::HittableList* d_world,
+		curandState* rand_state, int maxBounces, bool skyEnabled)
+	{
 		CRT::Ray current_ray = r;
 		CRT::Color accumulated_color(1.0f, 1.0f, 1.0f);
-		CRT::Color final_color(0.0f, 0.0f, 0.0f);
-		const int MAX_BOUNCES = 20;
 		const int MIN_BOUNCES = 3;
 		const float MAX_PROB = 0.95f;
 
-		for (int bounce = 0; bounce < MAX_BOUNCES; bounce++) {
+		for (int bounce = 0; bounce < maxBounces; bounce++) {
 			CRT::HitInfo rec;
 
 			if (bounce >= MIN_BOUNCES) {
 				float survival_prob = fmaxf(accumulated_color.x(), fmaxf(accumulated_color.y(), accumulated_color.z()));
 				survival_prob = fminf(survival_prob, MAX_PROB);
-
-				if (curand_uniform(rand_state) > survival_prob) {
-					break;  // Terminate the path
+				if (survival_prob <= 0.0f || curand_uniform(rand_state) > survival_prob) {
+					break;  // Russian roulette termination
 				}
 				accumulated_color /= survival_prob;
 			}
 
 			if (d_sceneRoot->hit(current_ray, CRT::Interval(0.001f, INFINITY), rec)) {
+				if (rec.MaterialIndex >= (uint32_t)d_world->m_NumMaterials || !d_world->m_Materials[rec.MaterialIndex]) {
+					break; // invalid material: terminate instead of looping on the same ray
+				}
 				CRT::Ray scattered{};
 				CRT::Color attenuation{};
-
-				if (rec.MaterialIndex >= 0 && rec.MaterialIndex < d_world->m_NumMaterials) {
-					if (d_world->m_Materials[rec.MaterialIndex]->scatter(current_ray, rec, attenuation, scattered, rand_state)) {
-						accumulated_color *= attenuation;
-						current_ray = scattered;
-					}
-					else {
-						return d_world->m_Materials[rec.MaterialIndex]->emit();
-					}
+				const CRT::Material* mat = d_world->m_Materials[rec.MaterialIndex];
+				if (mat->scatter(current_ray, rec, attenuation, scattered, rand_state)) {
+					accumulated_color *= attenuation;
+					current_ray = scattered;
+				}
+				else {
+					return accumulated_color * mat->emit();
 				}
 			}
 			else {
-				// Ray didn't hit anything, add background color
-				CRT::Color background_color = CRT::getBackgroundColor(current_ray);
-				final_color = accumulated_color * background_color;
-				break;
+				if (!skyEnabled) return CRT::Color(0.0f, 0.0f, 0.0f);
+				return accumulated_color * CRT::getBackgroundColor(current_ray);
 			}
 		}
-		return final_color;
+		return CRT::Color(0.0f, 0.0f, 0.0f);
+	}
+
+	__device__ CRT::Color rayColor(const CRT::Ray& r, CRT::BVHNode* d_sceneRoot, CRT::HittableList* d_world, curandState* rand_state) {
+		return traceRay(r, d_sceneRoot, d_world, rand_state, 20, true);
 	}
 
 	__global__ void render(unsigned char* data, CRT::BVHNode* d_sceneRoot, CRT::HittableList* d_world, curandState* rand_state, int imageWidth, int imageHeight) {
@@ -163,5 +195,47 @@ namespace CUDAKernels {
 
 		CRT::writeColor(data, data_pixel_index, CRT::d_camera.m_PixelSampleScale * pixel_color);
 		rand_state[pixel_index] = local_rand_state;
+	}
+
+	// Progressive accumulation: adds `samples` new samples per pixel into a
+	// float accumulation buffer. Launching many short passes (instead of one
+	// launch with thousands of samples) keeps each kernel well below OS GPU
+	// watchdog limits and enables progress reporting / previews / cancellation.
+	__global__ void renderAccumulate(float4* accum, CRT::BVHNode* d_sceneRoot, CRT::HittableList* d_world,
+		curandState* rand_state, int imageWidth, int imageHeight, int samples, int maxBounces, int skyEnabled)
+	{
+		int x = threadIdx.x + blockIdx.x * blockDim.x;
+		int y = threadIdx.y + blockIdx.y * blockDim.y;
+		if (x >= imageWidth || y >= imageHeight) return;
+
+		int pixel_index = y * imageWidth + x;
+		curandState local_rand_state = rand_state[pixel_index];
+
+		CRT::Color c(0, 0, 0);
+		for (int s = 0; s < samples; s++) {
+			const CRT::Ray& r = CRT::d_camera.getRay(x, y, imageWidth, imageHeight, &local_rand_state);
+			CRT::Color sc = traceRay(r, d_sceneRoot, d_world, &local_rand_state, maxBounces, skyEnabled != 0);
+			// Guard against NaN/Inf fireflies poisoning the accumulation buffer.
+			if (isfinite(sc.x()) && isfinite(sc.y()) && isfinite(sc.z())) c += sc;
+		}
+		float4 a = accum[pixel_index];
+		a.x += c.x(); a.y += c.y(); a.z += c.z(); a.w += (float)samples;
+		accum[pixel_index] = a;
+		rand_state[pixel_index] = local_rand_state;
+	}
+
+	// Converts the accumulation buffer to 8-bit sRGB-ish (gamma 2) RGBA and flips
+	// it vertically on the GPU so row 0 is the top of the image (PNG order).
+	// The camera's v coordinate starts at the bottom, which is why the SFML
+	// viewer previously flipped the image on the CPU.
+	__global__ void resolveImage(const float4* accum, unsigned char* out, int imageWidth, int imageHeight)
+	{
+		int x = threadIdx.x + blockIdx.x * blockDim.x;
+		int y = threadIdx.y + blockIdx.y * blockDim.y;
+		if (x >= imageWidth || y >= imageHeight) return;
+		float4 a = accum[y * imageWidth + x];
+		float inv = a.w > 0.0f ? 1.0f / a.w : 0.0f;
+		int outIndex = ((imageHeight - 1 - y) * imageWidth + x) * 4;
+		CRT::writeColor(out, outIndex, CRT::Vec3(a.x * inv, a.y * inv, a.z * inv));
 	}
 }

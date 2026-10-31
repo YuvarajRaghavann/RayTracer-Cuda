@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>CUDA Ray Tracer</title>
+  <meta name="description" content="Path-traced renders on a real NVIDIA GPU, controlled from the browser." />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/config.js"></script>
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body>
+  <a class="skip" href="#viewport">Skip to viewport</a>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs><circle cx="16" cy="16" r="9" fill="none" stroke="url(#g)" stroke-width="2.5"/><path d="M2 26 L13 18 M19 14 L30 6" stroke="url(#g)" stroke-width="2.5" stroke-linecap="round"/></svg>
+      <div>
+        <h1>CUDA Ray Tracer</h1>
+        <p class="tagline">GPU path tracing with BVH acceleration</p>
+      </div>
+    </div>
+    <div class="status" role="status" aria-live="polite">
+      <span class="pill" id="pill-api" data-state="pending"><i></i><span>API: connecting…</span></span>
+      <span class="pill" id="pill-gpu" data-state="pending"><i></i><span>GPU: checking…</span></span>
+      <button class="icon-btn" id="btn-refresh" type="button" title="Re-check API and GPU" aria-label="Re-check API and GPU">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" hidden></div>
+
+  <main class="layout">
+    <!-- Controls -->
+    <form class="panel controls" id="controls" novalidate aria-label="Render settings">
+      <section>
+        <h2>Scene</h2>
+        <div class="scene-list" id="scene-list" role="radiogroup" aria-label="Scene">
+          <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Output</h2>
+        <div class="row2">
+          <label>Width<input type="number" id="in-width" min="16" step="1" inputmode="numeric" required /></label>
+          <label>Height<input type="number" id="in-height" min="16" step="1" inputmode="numeric" required /></label>
+        </div>
+        <div class="chips" id="res-presets" aria-label="Resolution presets">
+          <button type="button" data-w="640" data-h="640">640²</button>
+          <button type="button" data-w="960" data-h="540">960×540</button>
+          <button type="button" data-w="1280" data-h="720">720p</button>
+          <button type="button" data-w="1920" data-h="1080">1080p</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>Quality</h2>
+        <div class="segmented" id="quality" role="radiogroup" aria-label="Quality preset">
+          <button type="button" role="radio" data-spp="16" data-bounces="8">Draft</button>
+          <button type="button" role="radio" data-spp="128" data-bounces="20">Standard</button>
+          <button type="button" role="radio" data-spp="512" data-bounces="20">High</button>
+          <button type="button" role="radio" data-spp="2048" data-bounces="32">Final</button>
+        </div>
+        <label class="slider">Samples per pixel <output id="out-spp"></output>
+          <input type="range" id="in-spp" min="0" max="12" step="1" />
+        </label>
+        <label class="slider">Max bounces <output id="out-bounces"></output>
+          <input type="range" id="in-bounces" min="1" max="50" step="1" />
+        </label>
+        <p class="hint" id="workload"></p>
+      </section>
+
+      <section>
+        <h2>Look</h2>
+        <label>Hero material <small id="hero-object"></small>
+          <div class="segmented" id="hero" role="radiogroup" aria-label="Hero material">
+            <button type="button" role="radio" data-v="default">Scene</button>
+            <button type="button" role="radio" data-v="diffuse">Diffuse</button>
+            <button type="button" role="radio" data-v="metal">Metal</button>
+            <button type="button" role="radio" data-v="glass">Glass</button>
+          </div>
+        </label>
+        <label>Sky light
+          <div class="segmented" id="sky" role="radiogroup" aria-label="Sky light">
+            <button type="button" role="radio" data-v="default">Default</button>
+            <button type="button" role="radio" data-v="on">On</button>
+            <button type="button" role="radio" data-v="off">Off</button>
+          </div>
+        </label>
+      </section>
+
+      <details class="camera">
+        <summary><h2>Camera</h2><span class="hint">position, target &amp; lens</span></summary>
+        <fieldset>
+          <legend>Position (x, y, z)</legend>
+          <div class="row3"><input type="number" step="0.1" id="cam-px" aria-label="Position x"/><input type="number" step="0.1" id="cam-py" aria-label="Position y"/><input type="number" step="0.1" id="cam-pz" aria-label="Position z"/></div>
+        </fieldset>
+        <fieldset>
+          <legend>Look at (x, y, z)</legend>
+          <div class="row3"><input type="number" step="0.1" id="cam-tx" aria-label="Target x"/><input type="number" step="0.1" id="cam-ty" aria-label="Target y"/><input type="number" step="0.1" id="cam-tz" aria-label="Target z"/></div>
+        </fieldset>
+        <div class="row3">
+          <label>FOV°<input type="number" id="cam-fov" min="5" max="120" step="1" /></label>
+          <label>Aperture<input type="number" id="cam-ap" min="0" max="2" step="0.01" /></label>
+          <label>Focus<input type="number" id="cam-focus" min="0.05" step="0.1" placeholder="auto" /></label>
+        </div>
+        <label>Seed<input type="number" id="in-seed" min="0" step="1" /></label>
+      </details>
+
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+
+      <div class="actions">
+        <button type="submit" class="btn primary" id="btn-render" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z" fill="currentColor"/></svg>Render on GPU
+        </button>
+        <button type="button" class="btn danger" id="btn-cancel" hidden>Cancel</button>
+        <button type="button" class="btn ghost" id="btn-reset">Reset</button>
+      </div>
+    </form>
+
+    <!-- Viewport -->
+    <section class="panel viewport-panel" aria-label="Render viewport">
+      <div class="viewport-toolbar">
+        <div class="zoom" role="group" aria-label="Zoom">
+          <button type="button" class="icon-btn" id="z-fit" title="Fit to view" aria-pressed="true">Fit</button>
+          <button type="button" class="icon-btn" id="z-1" title="Actual size (100%)">1:1</button>
+          <button type="button" class="icon-btn" id="z-out" title="Zoom out" aria-label="Zoom out">−</button>
+          <button type="button" class="icon-btn" id="z-in" title="Zoom in" aria-label="Zoom in">+</button>
+          <span class="zoom-level" id="zoom-level"></span>
+        </div>
+        <a class="btn small" id="btn-download" href="#" download hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Download PNG
+        </a>
+      </div>
+      <div class="viewport" id="viewport" tabindex="0" aria-live="polite">
+        <div class="empty" id="empty">
+          <svg viewBox="0 0 120 80" aria-hidden="true"><rect x="8" y="8" width="104" height="64" rx="8" fill="none" stroke="currentColor" stroke-dasharray="4 4"/><circle cx="60" cy="40" r="14" fill="none" stroke="currentColor"/><path d="M20 66 50 44M70 36l30-22" stroke="currentColor"/></svg>
+          <p><strong>No render yet.</strong></p>
+          <p class="hint">Pick a scene and press <em>Render on GPU</em>. The image shown here comes straight from the CUDA renderer.</p>
+        </div>
+        <img id="img" alt="" hidden />
+        <div class="progress-overlay" id="progress" hidden>
+          <div class="progress-card">
+            <div class="progress-head"><span id="p-status">Queued</span><span id="p-elapsed" class="mono">0.0 s</span></div>
+            <div class="bar" id="p-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div id="p-fill"></div></div>
+            <div class="progress-foot"><span id="p-stage" class="hint"></span><span id="p-samples" class="mono"></span></div>
+          </div>
+        </div>
+      </div>
+      <p class="caption hint" id="caption"></p>
+    </section>
+
+    <!-- Info -->
+    <aside class="panel info" aria-label="GPU and render information">
+      <section>
+        <h2>GPU</h2>
+        <dl class="kv" id="gpu-info"><dt>Status</dt><dd>Checking…</dd></dl>
+      </section>
+      <section>
+        <h2>Last render</h2>
+        <dl class="kv" id="render-info"><dt>—</dt><dd class="hint">No completed render</dd></dl>
+      </section>
+      <section>
+        <div class="section-head"><h2>History</h2><button type="button" class="link" id="btn-clear-history">Clear</button></div>
+        <ol class="history" id="history"><li class="hint">Renders from this browser appear here.</li></ol>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot hint">
+    <span>Renderer: <a href="https://github.com/Mordentary/RayTracer-Cuda" target="_blank" rel="noopener">Mordentary/RayTracer-Cuda</a> · No CPU fallback — every image is rendered by CUDA on the worker GPU.</span>
+    <span id="api-url"></span>
+  </footer>
+</body>
+</html>

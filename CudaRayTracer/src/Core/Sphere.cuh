@@ -1,5 +1,5 @@
 #pragma once
-#include "hittable.cuh"
+#include "Hittable.cuh"
 
 namespace CRT
 {

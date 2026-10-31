@@ -1,0 +1,28 @@
+# Render Blueprint for the public API gateway.
+# Render has no GPU instances, so this service only validates/rate-limits
+# requests and forwards them to the CUDA worker (see Dockerfile) running on an
+# NVIDIA GPU host. Set CRT_WORKER_URL and CRT_WORKER_TOKEN in the Render
+# dashboard (they are marked sync: false so they are never committed).
+services:
+  - type: web
+    name: cuda-raytracer-api
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: python3 -m server
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: CRT_MODE
+        value: gateway
+      - key: CRT_TRUST_PROXY
+        value: "1"
+      - key: CRT_RATE_LIMIT_PER_MIN
+        value: "10"
+      - key: CRT_CORS_ORIGINS
+        sync: false   # e.g. https://your-site.netlify.app,http://localhost:5173
+      - key: CRT_WORKER_URL
+        sync: false   # e.g. https://<your-gpu-host>/
+      - key: CRT_WORKER_TOKEN
+        sync: false   # long random secret, same value as on the worker
+      - key: PYTHON_VERSION
+        value: "3.11.9"

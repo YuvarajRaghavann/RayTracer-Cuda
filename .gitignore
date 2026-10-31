@@ -15,3 +15,14 @@ assets/
 **.vcxproj.filters
 **.vcxproj.user
 **.nvsettings
+# Headless / web build outputs
+build/
+CudaRayTracer/scenes/models/bunny.obj
+web/node_modules/
+web/dist/
+web/.env
+web/.env.local
+**/__pycache__/
+*.pyc
+crt-jobs/
+.env

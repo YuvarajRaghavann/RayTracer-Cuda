@@ -9,17 +9,23 @@
 #else
 #define CUDA_KERNEL(...) <<< __VA_ARGS__ >>>
 #define FAKEINIT
+// CUDAHelpers.h defines a throwing CUDA_CHECK; only fall back to the legacy
+// exit-on-error version when that header was not included first.
+#ifndef CUDA_CHECK
 #define CUDA_CHECK(val) checkCuda( (val), #val, __FILE__, __LINE__ )
+#endif
+#ifndef COPY_TO_SYMBOL
 #define COPY_TO_SYMBOL(smbl, src, size) cudaMemcpyToSymbol(smbl, src, size);
+#endif
 
 #endif
 
 template<class T>
-__host__ __device__ void swap(T& val1, T& t2)
+__host__ __device__ void swap(T& val1, T& val2)
 {
 	T temp = val1;
 	val1 = val2;
-	val2 = val1;
+	val2 = temp;
 }
 
 template<class T>
@@ -37,6 +43,8 @@ __host__ __device__ void swap_triplet(T& val1, T& val2, T& val3, T& t1, T& t2, T
 	t2 = temp2;
 	t3 = temp3;
 }
+
+inline void checkCuda(cudaError_t result, char const* const func, const char* const file, int const line);
 
 namespace CudaAlloc
 {
@@ -164,10 +172,11 @@ namespace CudaAlloc
 template<typename T>
 using CudaMem = CudaAlloc::Memory<T>;
 
-void checkCuda(cudaError_t result, char const* const func, const char* const file, int const line)
+inline void checkCuda(cudaError_t result, char const* const func, const char* const file, int const line)
 {
 	if (result) {
-		std::cerr << "CUDA error = " << static_cast<unsigned int>(result) << " at "
+		std::cerr << "CUDA error = " << static_cast<unsigned int>(result) << " ("
+			<< cudaGetErrorString(result) << ") at "
 			<< file << ":" << line << " '" << func << "' \n";
 		cudaDeviceReset();
 		exit(99);

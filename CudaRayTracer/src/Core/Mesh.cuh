@@ -218,7 +218,7 @@ namespace CRT
 			}
 		}
 
-		// Evaluate a “surface area heuristic”
+		// Evaluate a "surface area heuristic"
 		__device__ float evaluateSAH(const BVHNode& node, int axis, float pos, int start, int end) {
 			AABB leftBox = AABB_EMPTY;
 			AABB rightBox = AABB_EMPTY;
@@ -272,7 +272,7 @@ namespace CRT
 			HitInfo& rec,
 			int triBaseIndex) const
 		{
-			// Möller–Trumbore or similar
+			// Moller-Trumbore or similar
 			const float EPSILON = 1e-8f;
 			CRT::Vec3 edge1 = v1.Position - v0.Position;
 			CRT::Vec3 edge2 = v2.Position - v0.Position;

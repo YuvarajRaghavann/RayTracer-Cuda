@@ -5,6 +5,7 @@
 #include <curand_kernel.h>
 #include <stdexcept>
 #include <iostream>
+#include <string>
 
 #define CUDA_CHECK(val) CUDAHelpers::checkCuda( (val), #val, __FILE__, __LINE__ )
 #define COPY_TO_SYMBOL(smbl, src, size) cudaMemcpyToSymbol(smbl, src, size)
@@ -18,10 +19,12 @@ namespace CUDAHelpers {
 
 	inline void checkCuda(cudaError_t result, char const* const func, const char* const file, int const line) {
 		if (result) {
-			std::cerr << "CUDA error = " << static_cast<unsigned int>(result) << " at "
-				<< file << ":" << line << " '" << func << "' \n";
+			std::string msg = std::string("CUDA error ") + std::to_string(static_cast<unsigned int>(result)) +
+				" (" + cudaGetErrorName(result) + ": " + cudaGetErrorString(result) + ") at " +
+				file + ":" + std::to_string(line) + " '" + func + "'";
+			std::cerr << msg << "\n";
 			cudaDeviceReset();
-			throw std::runtime_error("CUDA error");
+			throw std::runtime_error(msg);
 		}
 	}
 

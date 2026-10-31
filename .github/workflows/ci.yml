@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  api:
+    name: API tests (Python, no GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m unittest discover -s tests -v
+
+  web:
+    name: Frontend typecheck, tests and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  cuda-build:
+    name: Compile CUDA renderer with nvcc (no GPU on runner - compile only)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.5.1-devel-ubuntu22.04
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends git cmake g++ make python3 ca-certificates
+      - uses: actions/checkout@v4
+      - run: bash scripts/fetch_assets.sh
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
+      - run: cmake --build build -j2
+      - name: Binary runs and reports honestly that no GPU is present
+        run: |
+          ./build/crt_headless --list-scenes
+          ./build/crt_headless --info || test $? -eq 2
