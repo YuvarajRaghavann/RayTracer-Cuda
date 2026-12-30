@@ -1,6 +1,6 @@
 # CUDA-Accelerated Ray Tracer — now with a web app
 
-This project is an enhanced version of my basic ray tracer, accelerated with CUDA. The entire path-tracing pipeline runs on the GPU, with BVH acceleration (scene level + per-mesh SAH), OBJ loading, and Diffuse / Metal / Dielectric / DiffuseLight materials.
+This repository is a fork of [Mordentary/RayTracer-Cuda](https://github.com/Mordentary/RayTracer-Cuda), with experimental extensions for a headless CUDA renderer, HTTP API and browser UI. The original CUDA ray tracer and its rendering foundations belong to the upstream project. The entire path-tracing pipeline runs on the GPU, with BVH acceleration (scene level + per-mesh SAH), OBJ loading, and Diffuse / Metal / Dielectric / DiffuseLight materials.
 
 Rendering in 2K with 2000 samples per pixel and 20 bounces takes several minutes on a 3050 Ti; lower sample counts run in real time in the interactive viewer.
 
